@@ -154,6 +154,7 @@ async def _subscribe_tables(rt: Any, stop_event: asyncio.Event) -> None:
         ("payra-messages", "messages"),
         ("payra-conversations", "conversations"),
         ("payra-members", "conversation_members"),
+        ("payra-reactions", "message_reactions"),
     ):
         try:
             ch = rt.channel(channel_name)

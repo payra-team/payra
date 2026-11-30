@@ -27,6 +27,7 @@ from payra.services import realtime as realtime_service
 from payra.services import storage as storage_service
 from payra.ui.effects import apply_card_shadow
 from payra.ui.theme import DETAIL_WIDTH, NAV_COLLAPSED_WIDTH, NAV_WIDTH
+from payra.ui.widgets.ai_pane import AiPane
 from payra.ui.widgets.chat_list import ChatListPanel
 from payra.ui.widgets.chat_pane import ChatPane
 from payra.ui.widgets.detail_panel import DetailPanel
@@ -72,9 +73,11 @@ class MainWindow(QMainWindow):
         self.nav = NavSidebar()
         self.chat_list = ChatListPanel()
         self.chat_pane = ChatPane()
+        self.ai_pane = AiPane()
+        self.ai_pane.hide()
         self.detail = DetailPanel()
 
-        for card in (self.nav, self.chat_list, self.chat_pane):
+        for card in (self.nav, self.chat_list, self.chat_pane, self.ai_pane):
             apply_card_shadow(card)
 
         self._detail_shadow = apply_card_shadow(self.detail)
@@ -83,6 +86,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.nav)
         layout.addWidget(self.chat_list)
         layout.addWidget(self.chat_pane, stretch=1)
+        layout.addWidget(self.ai_pane, stretch=1)
         layout.addWidget(self.detail)
 
         self.setCentralWidget(root)
@@ -95,6 +99,7 @@ class MainWindow(QMainWindow):
         self.chat_pane.profile_clicked.connect(self.toggle_detail_panel)
         self.chat_pane.star_requested.connect(self._on_star)
         self.chat_pane.load_older_requested.connect(self._load_older_messages)
+        self.chat_pane.react_requested.connect(self._on_react)
         self.detail.close_requested.connect(self.close_detail_panel)
         self.detail.star_requested.connect(self._on_star)
         self.detail.delete_contact_requested.connect(self._on_delete_chat)
@@ -237,6 +242,8 @@ class MainWindow(QMainWindow):
             cid = str(record.get("conversation_id") or old_record.get("conversation_id") or "")
             reload_active = bool(cid and cid == self._active_id)
             self._schedule_quiet_refresh(reload_active=reload_active)
+        elif table == "message_reactions":
+            self._handle_realtime_reaction(event_type, record, old_record)
 
     def _handle_realtime_message(
         self, event_type: str, record: dict, old_record: dict
@@ -265,6 +272,13 @@ class MainWindow(QMainWindow):
         msg = chat_service.row_to_message(record, me_id)
         if msg.id and any(m.id == msg.id for m in conv.messages):
             return
+        if msg.reply_to_id and not msg.reply_preview:
+            parent = next((m for m in conv.messages if m.id == msg.reply_to_id), None)
+            if parent is not None:
+                msg.reply_preview = parent.text or (
+                    "📷 Image" if parent.image_path else "Message"
+                )
+                msg.reply_outgoing = parent.outgoing
 
         conv.preview = msg.text or conv.preview
         conv.time = msg.time or conv.time
@@ -292,6 +306,32 @@ class MainWindow(QMainWindow):
         self.chat_list.set_conversations(self._filtered())
         if self._active_id:
             self.chat_list.select(self._active_id)
+
+    def _handle_realtime_reaction(
+        self, event_type: str, record: dict, old_record: dict
+    ) -> None:
+        del event_type
+        mid = str(record.get("message_id") or old_record.get("message_id") or "")
+        if not mid or not self._active_id:
+            return
+        conversation = self._conversations.get(self._active_id)
+        if conversation is None or not any(m.id == mid for m in conversation.messages):
+            return
+
+        def work():
+            return chat_service.reactions_for_message(mid)
+
+        def ok(reactions) -> None:
+            conv = self._conversations.get(self._active_id)
+            if conv is None:
+                return
+            for message in conv.messages:
+                if message.id == mid:
+                    message.reactions = list(reactions or [])
+                    break
+            self.chat_pane.update_message_reactions(mid, reactions)
+
+        self._run_background(work, ok)
 
     def _handle_realtime_conversation(
         self, event_type: str, record: dict, old_record: dict
@@ -629,16 +669,37 @@ class MainWindow(QMainWindow):
             wait_cursor=False,
         )
 
-    def _on_send(self, text: str) -> None:
+    def _on_send(self, text: str, reply_to_id: str = "") -> None:
         if not self._active_id or self._sending:
             return
+        reply_id = (reply_to_id or "").strip() or None
+        reply_preview = ""
+        reply_outgoing = False
+        if reply_id:
+            conversation = self._conversations.get(self._active_id)
+            parent = next(
+                (m for m in (conversation.messages if conversation else []) if m.id == reply_id),
+                None,
+            )
+            if parent is not None:
+                reply_preview = parent.text or (
+                    "📷 Image" if parent.image_path else "Message"
+                )
+                reply_outgoing = parent.outgoing
+
         if self._live:
             cid = self._active_id
             self._sending = True
             self.chat_pane.set_sending(True)
 
             def work():
-                return chat_service.send_message(cid, text)
+                return chat_service.send_message(
+                    cid,
+                    text,
+                    reply_to_id=reply_id,
+                    reply_preview=reply_preview,
+                    reply_outgoing=reply_outgoing,
+                )
 
             def ok(msg) -> None:
                 self._sending = False
@@ -674,13 +735,53 @@ class MainWindow(QMainWindow):
 
         conversation = self._conversations[self._active_id]
         conversation.messages.append(
-            Message(text=text, outgoing=True, time="Now", seen=False)
+            Message(
+                text=text,
+                outgoing=True,
+                time="Now",
+                seen=False,
+                reply_to_id=reply_id,
+                reply_preview=reply_preview,
+                reply_outgoing=reply_outgoing,
+            )
         )
         conversation.preview = text
         conversation.time = "Now"
         self.chat_pane.append_outgoing(text)
         self.chat_list.set_conversations(list(self._conversations.values()))
         self.chat_list.select(self._active_id)
+
+    def _on_react(self, message_id: str, emoji: str) -> None:
+        if not self._live or not message_id or not emoji:
+            return
+        mid = message_id
+
+        def work():
+            return chat_service.set_message_reaction(mid, emoji)
+
+        def ok(reactions) -> None:
+            cid = self._active_id
+            if not cid:
+                return
+            conversation = self._conversations.get(cid)
+            if conversation is not None:
+                for message in conversation.messages:
+                    if message.id == mid:
+                        message.reactions = list(reactions or [])
+                        break
+            self.chat_pane.update_message_reactions(mid, reactions)
+
+        def fail(err: str) -> None:
+            QMessageBox.warning(self, "Reaction failed", err)
+
+        run_busy(
+            self._busy_host(),
+            "Updating reaction…",
+            work,
+            on_success=ok,
+            on_error=fail,
+            wait_cursor=False,
+        )
 
     def _on_attach(self) -> None:
         if not self._live:
@@ -708,12 +809,29 @@ class MainWindow(QMainWindow):
         if not self._active_id or self._sending:
             return
         cid = self._active_id
+        reply = self.chat_pane.current_reply()
+        reply_id = reply.id if reply else None
+        reply_preview = ""
+        reply_outgoing = False
+        if reply is not None:
+            reply_preview = reply.text or (
+                "📷 Image" if reply.image_path else "Message"
+            )
+            reply_outgoing = reply.outgoing
+            self.chat_pane.clear_reply()
         self._sending = True
         self.chat_pane.set_sending(True)
 
         def work():
             url = storage_service.upload_chat_image(path)
-            msg = chat_service.send_message(cid, caption, image_path=url)
+            msg = chat_service.send_message(
+                cid,
+                caption,
+                image_path=url,
+                reply_to_id=reply_id,
+                reply_preview=reply_preview,
+                reply_outgoing=reply_outgoing,
+            )
             return msg, url
 
         def ok(result) -> None:
@@ -1028,13 +1146,19 @@ class MainWindow(QMainWindow):
         dialog.profile_updated.connect(self.nav.refresh_you)
         dialog.exec()
 
+    def _show_ai_mode(self, enabled: bool) -> None:
+        """Swap human chat chrome for the dedicated AI pane."""
+        self.ai_pane.setVisible(enabled)
+        self.chat_list.setVisible(not enabled)
+        self.chat_pane.setVisible(not enabled)
+        if enabled:
+            self.close_detail_panel()
+
     def _on_section(self, key: str) -> None:
         self._section = key
         if key == "ai":
-            QMessageBox.information(
-                self,
-                "Payra AI",
-                "AI assistant is Phase 3 — skipped for this release.",
-            )
+            self._show_ai_mode(True)
+            return
+        self._show_ai_mode(False)
         self._apply_section(select_first=True)
         self.close_detail_panel()

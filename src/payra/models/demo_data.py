@@ -11,6 +11,13 @@ ME_AVATAR = DEFAULT_AVATAR
 
 
 @dataclass
+class MessageReaction:
+    emoji: str
+    count: int = 1
+    reacted_by_me: bool = False
+
+
+@dataclass
 class Message:
     text: str
     outgoing: bool
@@ -19,6 +26,10 @@ class Message:
     seen: bool = True  # outgoing: ✓✓ when True, ✓ when False
     created_at: str | None = None  # ISO timestamp for pagination cursor
     id: str = ""
+    reply_to_id: str | None = None
+    reply_preview: str = ""
+    reply_outgoing: bool = False
+    reactions: list[MessageReaction] = field(default_factory=list)
 
 
 @dataclass

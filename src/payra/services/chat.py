@@ -5,7 +5,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from payra.models.demo_data import ContactPerson, Conversation, Message, ME_AVATAR
+from payra.models.demo_data import (
+    ContactPerson,
+    Conversation,
+    ME_AVATAR,
+    Message,
+    MessageReaction,
+)
 from payra.resources import normalize_avatar_url
 from payra.services import supabase_client as sb
 from payra.services.auth import current_session
@@ -133,13 +139,123 @@ def list_directory() -> list[ContactPerson]:
 MESSAGE_PAGE_SIZE = 40
 
 
-def row_to_message(row: dict, me: str | None = None) -> Message:
+def _preview_from_row(row: dict | None) -> str:
+    if not row:
+        return "Message"
+    content = (row.get("content") or "").strip()
+    if content:
+        return content[:120]
+    if row.get("image_path"):
+        return "📷 Image"
+    return "Message"
+
+
+def _aggregate_reactions(
+    rows: list[dict], me: str
+) -> dict[str, list[MessageReaction]]:
+    """Group reaction rows by message_id → emoji summaries."""
+    buckets: dict[str, dict[str, list[str]]] = {}
+    for row in rows:
+        mid = str(row.get("message_id") or "")
+        emoji = str(row.get("emoji") or "")
+        uid = str(row.get("user_id") or "")
+        if not mid or not emoji:
+            continue
+        by_emoji = buckets.setdefault(mid, {})
+        by_emoji.setdefault(emoji, []).append(uid)
+
+    out: dict[str, list[MessageReaction]] = {}
+    for mid, by_emoji in buckets.items():
+        summaries = [
+            MessageReaction(
+                emoji=emoji,
+                count=len(uids),
+                reacted_by_me=me in uids,
+            )
+            for emoji, uids in sorted(by_emoji.items(), key=lambda item: (-len(item[1]), item[0]))
+        ]
+        out[mid] = summaries
+    return out
+
+
+def reactions_for_message(message_id: str) -> list[MessageReaction]:
+    """Fetch aggregated reactions for one message."""
+    client = _require_client()
+    me = _me_id()
+    result = (
+        client.table("message_reactions")
+        .select("message_id, user_id, emoji")
+        .eq("message_id", message_id)
+        .execute()
+    )
+    return _aggregate_reactions(list(result.data or []), me).get(message_id, [])
+
+
+def set_message_reaction(message_id: str, emoji: str) -> list[MessageReaction]:
+    """Toggle or change the current user's reaction on a message."""
+    client = _require_client()
+    me = _me_id()
+    emoji = (emoji or "").strip()
+    if not emoji or not message_id:
+        raise ValueError("Reaction is empty.")
+
+    existing = (
+        client.table("message_reactions")
+        .select("emoji")
+        .eq("message_id", message_id)
+        .eq("user_id", me)
+        .limit(1)
+        .execute()
+    )
+    rows = list(existing.data or [])
+    current = str(rows[0].get("emoji") or "") if rows else ""
+
+    if current == emoji:
+        (
+            client.table("message_reactions")
+            .delete()
+            .eq("message_id", message_id)
+            .eq("user_id", me)
+            .execute()
+        )
+    else:
+        client.table("message_reactions").upsert(
+            {
+                "message_id": message_id,
+                "user_id": me,
+                "emoji": emoji,
+            }
+        ).execute()
+    return reactions_for_message(message_id)
+
+
+def row_to_message(
+    row: dict,
+    me: str | None = None,
+    *,
+    reply_map: dict[str, dict] | None = None,
+    reactions_map: dict[str, list[MessageReaction]] | None = None,
+) -> Message:
     """Convert a Supabase `messages` row dict into a UI Message."""
     uid = me if me is not None else _me_id()
     content = row.get("content") or ""
     image_path = row.get("image_path")
     text = content if content else ("📷 Image" if image_path else "")
     created = row.get("created_at")
+    mid = str(row.get("id") or "")
+    reply_to_id = row.get("reply_to_id")
+    reply_to = str(reply_to_id) if reply_to_id else None
+    reply_preview = ""
+    reply_outgoing = False
+    if reply_to:
+        parent = (reply_map or {}).get(reply_to)
+        if parent is None and isinstance(row.get("reply"), dict):
+            parent = row["reply"]
+        if parent:
+            reply_preview = _preview_from_row(parent)
+            reply_outgoing = str(parent.get("sender_id")) == uid
+        else:
+            reply_preview = "Message"
     return Message(
         text=text,
         outgoing=str(row.get("sender_id")) == uid,
@@ -147,12 +263,52 @@ def row_to_message(row: dict, me: str | None = None) -> Message:
         image_path=image_path,
         seen=True,
         created_at=str(created) if created else None,
-        id=str(row.get("id") or ""),
+        id=mid,
+        reply_to_id=reply_to,
+        reply_preview=reply_preview,
+        reply_outgoing=reply_outgoing,
+        reactions=list((reactions_map or {}).get(mid, [])),
     )
 
 
-def _row_to_message(row: dict, me: str) -> Message:
-    return row_to_message(row, me)
+def _row_to_message(
+    row: dict,
+    me: str,
+    *,
+    reply_map: dict[str, dict] | None = None,
+    reactions_map: dict[str, list[MessageReaction]] | None = None,
+) -> Message:
+    return row_to_message(
+        row, me, reply_map=reply_map, reactions_map=reactions_map
+    )
+
+
+def _fetch_reply_map(client: Any, reply_ids: list[str]) -> dict[str, dict]:
+    ids = [rid for rid in dict.fromkeys(reply_ids) if rid]
+    if not ids:
+        return {}
+    result = (
+        client.table("messages")
+        .select("id, content, image_path, sender_id")
+        .in_("id", ids)
+        .execute()
+    )
+    return {str(row["id"]): row for row in (result.data or []) if row.get("id")}
+
+
+def _fetch_reactions_map(
+    client: Any, message_ids: list[str], me: str
+) -> dict[str, list[MessageReaction]]:
+    ids = [mid for mid in dict.fromkeys(message_ids) if mid]
+    if not ids:
+        return {}
+    result = (
+        client.table("message_reactions")
+        .select("message_id, user_id, emoji")
+        .in_("message_id", ids)
+        .execute()
+    )
+    return _aggregate_reactions(list(result.data or []), me)
 
 
 def load_messages(
@@ -184,7 +340,17 @@ def load_messages(
     has_more = len(rows) > limit
     if has_more:
         rows = rows[:limit]
-    messages = [_row_to_message(row, me) for row in reversed(rows)]
+    rows = list(reversed(rows))
+    reply_map = _fetch_reply_map(
+        client, [str(r["reply_to_id"]) for r in rows if r.get("reply_to_id")]
+    )
+    reactions_map = _fetch_reactions_map(
+        client, [str(r["id"]) for r in rows if r.get("id")], me
+    )
+    messages = [
+        _row_to_message(row, me, reply_map=reply_map, reactions_map=reactions_map)
+        for row in rows
+    ]
     return messages, has_more
 
 
@@ -443,30 +609,38 @@ def send_message(
     content: str = "",
     *,
     image_path: str | None = None,
+    reply_to_id: str | None = None,
+    reply_preview: str = "",
+    reply_outgoing: bool = False,
 ) -> Message:
     client = _require_client()
     me = _me_id()
     text = (content or "").strip()
     if not text and not image_path:
         raise ValueError("Message is empty.")
-    result = (
-        client.table("messages")
-        .insert(
-            {
-                "conversation_id": conversation_id,
-                "sender_id": me,
-                "content": text,
-                "image_path": image_path,
-            }
-        )
-        .execute()
-    )
+    payload: dict[str, Any] = {
+        "conversation_id": conversation_id,
+        "sender_id": me,
+        "content": text,
+        "image_path": image_path,
+    }
+    reply_id = (reply_to_id or "").strip() or None
+    if reply_id:
+        payload["reply_to_id"] = reply_id
+    result = client.table("messages").insert(payload).execute()
     rows = result.data or []
     if not rows:
         raise ValueError("Failed to send message.")
     row = rows[0]
     mark_read(conversation_id)
     created = row.get("created_at")
+    preview = reply_preview
+    preview_outgoing = reply_outgoing
+    if reply_id and not preview:
+        parent_map = _fetch_reply_map(client, [reply_id])
+        parent = parent_map.get(reply_id)
+        preview = _preview_from_row(parent)
+        preview_outgoing = bool(parent and str(parent.get("sender_id")) == me)
     return Message(
         text=text if text else ("📷 Image" if image_path else ""),
         outgoing=True,
@@ -475,6 +649,10 @@ def send_message(
         seen=False,
         created_at=str(created) if created else None,
         id=str(row.get("id") or ""),
+        reply_to_id=reply_id,
+        reply_preview=preview if reply_id else "",
+        reply_outgoing=preview_outgoing if reply_id else False,
+        reactions=[],
     )
 
 

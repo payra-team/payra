@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QPoint, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QKeyEvent, QPainter, QPaintEvent, QTextOption
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeyEvent, QPainter, QPaintEvent, QTextOption
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -37,18 +37,121 @@ _EMOJI_SET = [
     "🔥", "✨", "💯", "🎉", "❤️", "💜", "💙", "💚",
 ]
 
+_QUICK_REACT = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
+
+
+class _MessageActionsPopup(QFrame):
+    """WhatsApp-style: reaction strip + simple Reply / Copy list."""
+
+    reply_chosen = Signal()
+    react_chosen = Signal(str)
+    copy_chosen = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, Qt.Popup)
+        self.setObjectName("MessageActionsPopup")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet(
+            "QFrame#MessageActionsPopup {"
+            "  background: transparent;"
+            "  border: none;"
+            "}"
+        )
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        strip = QFrame()
+        strip.setObjectName("ReactionStrip")
+        strip.setAttribute(Qt.WA_StyledBackground, True)
+        strip.setStyleSheet(
+            "QFrame#ReactionStrip {"
+            "  background: #FFFFFF;"
+            "  border: 1px solid #E8E4F2;"
+            "  border-radius: 22px;"
+            "}"
+        )
+        strip_row = QHBoxLayout(strip)
+        strip_row.setContentsMargins(8, 4, 8, 4)
+        strip_row.setSpacing(2)
+        for emoji in _QUICK_REACT:
+            btn = QToolButton()
+            btn.setText(emoji)
+            btn.setFixedSize(36, 36)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet(
+                "QToolButton {"
+                "  border: none; border-radius: 18px; font-size: 18px;"
+                "  background: transparent;"
+                "}"
+                "QToolButton:hover { background: #F0ECFA; }"
+            )
+            btn.clicked.connect(lambda _=False, e=emoji: self._pick_react(e))
+            strip_row.addWidget(btn)
+        root.addWidget(strip)
+
+        menu = QFrame()
+        menu.setObjectName("MessageActionMenu")
+        menu.setAttribute(Qt.WA_StyledBackground, True)
+        menu.setStyleSheet(
+            "QFrame#MessageActionMenu {"
+            "  background: #FFFFFF;"
+            "  border: 1px solid #E8E4F2;"
+            "  border-radius: 12px;"
+            "}"
+        )
+        menu_lay = QVBoxLayout(menu)
+        menu_lay.setContentsMargins(6, 6, 6, 6)
+        menu_lay.setSpacing(2)
+
+        for label, handler in (
+            ("Reply", self._pick_reply),
+            ("Copy", self._pick_copy),
+        ):
+            btn = QPushButton(label)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setMinimumHeight(36)
+            btn.setStyleSheet(
+                "QPushButton {"
+                "  text-align: left; padding: 8px 14px; border: none;"
+                "  border-radius: 8px; background: transparent;"
+                "  color: #1C1730; font-size: 14px; font-weight: 500;"
+                "}"
+                "QPushButton:hover { background: #F4F0FF; }"
+            )
+            btn.clicked.connect(handler)
+            menu_lay.addWidget(btn)
+        root.addWidget(menu)
+
+    def _pick_react(self, emoji: str) -> None:
+        self.react_chosen.emit(emoji)
+        self.hide()
+
+    def _pick_reply(self) -> None:
+        self.reply_chosen.emit()
+        self.hide()
+
+    def _pick_copy(self) -> None:
+        self.copy_chosen.emit()
+        self.hide()
+
 
 class BubbleCard(QWidget):
     def __init__(self, outgoing: bool, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._outgoing = outgoing
-        self._bg = _BUBBLE_OUT if outgoing else _BUBBLE_IN
+        self._base_bg = _BUBBLE_OUT if outgoing else _BUBBLE_IN
+        self._bg = self._base_bg
         self.setMaximumWidth(320)
         self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Maximum)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(10, 8, 10, 6)
         self._layout.setSpacing(4)
+
+    def set_highlight(self, on: bool) -> None:
+        self._bg = QColor("#B9F5D0") if on else self._base_bg
+        self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
         del event
@@ -108,6 +211,9 @@ class _ClickableImage(QLabel):
 
 class MessageBubble(QWidget):
     image_clicked = Signal(str)
+    reply_requested = Signal(object)  # Message
+    react_requested = Signal(str, str)  # message_id, emoji
+    jump_to_message = Signal(str)  # reply_to message id
 
     def __init__(
         self,
@@ -122,23 +228,63 @@ class MessageBubble(QWidget):
     ) -> None:
         super().__init__(parent)
         del peer_url, peer_initials, peer_accent, me_url
+        self._message = message
         outgoing = message.outgoing
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_menu)
 
         row = QHBoxLayout(self)
         row.setContentsMargins(8, 2, 8, 2)
         row.setSpacing(0)
 
+        stack = QVBoxLayout()
+        stack.setContentsMargins(0, 0, 0, 0)
+        stack.setSpacing(2)
+
         card = BubbleCard(outgoing)
         card.setMaximumWidth(max(120, max_bubble_width))
+        card.setContextMenuPolicy(Qt.CustomContextMenu)
+        card.customContextMenuRequested.connect(
+            lambda p, w=card: self._show_menu(w.mapTo(self, p))
+        )
         self._card = card
         self._image: _ClickableImage | None = None
         self._text: QLabel | None = None
+        self._reply_label: QLabel | None = None
+        self._highlight_timer: QTimer | None = None
         inner_max = max(80, max_bubble_width - 24)
+
+        if message.reply_to_id:
+            who = "You" if message.reply_outgoing else "Reply"
+            preview = (message.reply_preview or "Message").replace("\n", " ")
+            reply = QLabel(f"<b>{who}</b><br/>{preview}")
+            reply.setTextFormat(Qt.RichText)
+            reply.setWordWrap(True)
+            reply.setMaximumWidth(inner_max)
+            reply.setCursor(Qt.PointingHandCursor)
+            reply.setToolTip("Go to message")
+            reply.setContextMenuPolicy(Qt.NoContextMenu)
+            reply.setStyleSheet(
+                "background: rgba(28, 23, 48, 0.06); color: #5C566E; "
+                "font-size: 12px; border: none; border-left: 3px solid #25D366; "
+                "border-radius: 4px; padding: 4px 8px;"
+            )
+            reply.mousePressEvent = (  # type: ignore[method-assign]
+                lambda event, mid=message.reply_to_id: self._on_reply_preview_click(
+                    event, mid
+                )
+            )
+            self._reply_label = reply
+            card._layout.addWidget(reply)
 
         if message.image_path:
             img = _ClickableImage(message.image_path, max_w=inner_max)
             img.clicked.connect(self.image_clicked.emit)
+            img.setContextMenuPolicy(Qt.CustomContextMenu)
+            img.customContextMenuRequested.connect(
+                lambda p, w=img: self._show_menu(w.mapTo(self, p))
+            )
             self._image = img
 
             def _apply(url: str, pix, label=img) -> None:
@@ -156,7 +302,12 @@ class MessageBubble(QWidget):
         if show_text:
             text = QLabel(message.text)
             text.setWordWrap(True)
+            # Selectable for drag-copy, but never the native Copy/Select All menu.
             text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            text.setContextMenuPolicy(Qt.CustomContextMenu)
+            text.customContextMenuRequested.connect(
+                lambda p, w=text: self._show_menu(w.mapTo(self, p))
+            )
             text.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Maximum)
             text.setStyleSheet(
                 "background: transparent; color: #1C1730; font-size: 14px; "
@@ -186,13 +337,116 @@ class MessageBubble(QWidget):
             checks.setToolTip("Seen" if message.seen else "Sent")
             meta.addWidget(checks)
         card._layout.addLayout(meta)
+        stack.addWidget(card, 0, Qt.AlignRight if outgoing else Qt.AlignLeft)
+
+        self._reactions_host = QWidget()
+        self._reactions_host.setStyleSheet("background: transparent;")
+        self._reactions_row = QHBoxLayout(self._reactions_host)
+        self._reactions_row.setContentsMargins(2, 0, 2, 0)
+        self._reactions_row.setSpacing(4)
+        if outgoing:
+            self._reactions_row.addStretch()
+        self._render_reactions(message.reactions)
+        if not outgoing:
+            self._reactions_row.addStretch()
+        stack.addWidget(self._reactions_host)
 
         if outgoing:
             row.addStretch(1)
-            row.addWidget(card, 0, Qt.AlignRight | Qt.AlignBottom)
+            row.addLayout(stack)
         else:
-            row.addWidget(card, 0, Qt.AlignLeft | Qt.AlignBottom)
+            row.addLayout(stack)
             row.addStretch(1)
+
+    def message_id(self) -> str:
+        return self._message.id or ""
+
+    def set_reactions(self, reactions) -> None:
+        self._message.reactions = list(reactions or [])
+        self._render_reactions(self._message.reactions)
+
+    def _render_reactions(self, reactions) -> None:
+        while self._reactions_row.count():
+            item = self._reactions_row.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        outgoing = self._message.outgoing
+        if outgoing:
+            self._reactions_row.addStretch()
+        for reaction in reactions or []:
+            chip = QToolButton()
+            chip.setText(f"{reaction.emoji} {reaction.count}")
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.setToolTip("Remove your reaction" if reaction.reacted_by_me else "React")
+            if reaction.reacted_by_me:
+                mine = "background: #E7F8EE; border: 1px solid #25D366;"
+            else:
+                mine = "background: #FFFFFF; border: 1px solid #E0E0E0;"
+            chip.setStyleSheet(
+                f"QToolButton {{ {mine} border-radius: 12px; padding: 2px 7px; "
+                "font-size: 12px; }"
+                "QToolButton:hover { background: #F0F0F0; }"
+            )
+            chip.clicked.connect(
+                lambda _=False, e=reaction.emoji: self.react_requested.emit(
+                    self._message.id, e
+                )
+            )
+            self._reactions_row.addWidget(chip)
+        if not outgoing:
+            self._reactions_row.addStretch()
+        self._reactions_host.setVisible(bool(reactions))
+
+    def _on_reply_preview_click(self, event, message_id: str) -> None:
+        if event.button() == Qt.LeftButton and message_id:
+            self.jump_to_message.emit(message_id)
+            event.accept()
+            return
+        if event.button() == Qt.RightButton:
+            self._show_menu(self._reply_label.mapTo(self, event.pos()) if self._reply_label else event.pos())
+            event.accept()
+            return
+        event.ignore()
+
+    def _show_menu(self, pos) -> None:
+        if not self._message.id:
+            return
+        popup = _MessageActionsPopup(self.window())
+        popup.reply_chosen.connect(lambda: self.reply_requested.emit(self._message))
+        popup.react_chosen.connect(
+            lambda e: self.react_requested.emit(self._message.id, e)
+        )
+        popup.copy_chosen.connect(self._copy_message)
+        # Prefer above the bubble (WhatsApp); fall back below if clipped.
+        global_pos = self.mapToGlobal(pos)
+        hint = popup.sizeHint()
+        x = global_pos.x() - hint.width() // 3
+        y = global_pos.y() - hint.height() - 8
+        if y < 8:
+            y = global_pos.y() + 12
+        popup.move(max(8, x), max(8, y))
+        popup.show()
+
+    def _copy_message(self) -> None:
+        text = (self._message.text or "").strip()
+        if not text and self._message.image_path:
+            text = self._message.image_path
+        if not text:
+            return
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+
+    def flash_highlight(self) -> None:
+        """Brief WhatsApp-style focus flash after jumping to this message."""
+        self._card.set_highlight(True)
+        if self._highlight_timer is not None:
+            self._highlight_timer.stop()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda: self._card.set_highlight(False))
+        timer.start(900)
+        self._highlight_timer = timer
 
     def set_max_bubble_width(self, max_w: int) -> None:
         max_w = max(120, max_w)
@@ -202,6 +456,8 @@ class MessageBubble(QWidget):
             self._text.setMaximumWidth(inner)
         if self._image is not None:
             self._image.set_max_width(inner)
+        if self._reply_label is not None:
+            self._reply_label.setMaximumWidth(inner)
 
 
 class ExpandingInput(QTextEdit):
@@ -292,11 +548,12 @@ class KebabMenuButton(QToolButton):
 
 
 class ChatPane(QWidget):
-    send_requested = Signal(str)
+    send_requested = Signal(str, str)  # text, reply_to_id ("" if none)
     attach_requested = Signal()
     profile_clicked = Signal()
     star_requested = Signal()
     load_older_requested = Signal()
+    react_requested = Signal(str, str)  # message_id, emoji
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -310,6 +567,9 @@ class ChatPane(QWidget):
         self._loading_older = False
         self._conversation_id = ""
         self._scroll: QScrollArea | None = None
+        self._reply_to: Message | None = None
+        self._bubbles: dict[str, MessageBubble] = {}
+        self._pending_jump_id: str | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 14)
@@ -380,6 +640,37 @@ class ChatPane(QWidget):
         self._scroll.verticalScrollBar().valueChanged.connect(self._on_scroll)
         well_layout.addWidget(self._scroll)
         root.addWidget(message_well, stretch=1)
+
+        self._reply_bar = QFrame()
+        self._reply_bar.setObjectName("ReplyBar")
+        self._reply_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self._reply_bar.setVisible(False)
+        self._reply_bar.setStyleSheet(
+            "QFrame#ReplyBar {"
+            "  background: #FFFFFF; border: none; border-left: 3px solid #25D366;"
+            "  border-radius: 8px;"
+            "}"
+        )
+        reply_lay = QHBoxLayout(self._reply_bar)
+        reply_lay.setContentsMargins(12, 8, 8, 8)
+        reply_lay.setSpacing(8)
+        self._reply_info = QLabel("")
+        self._reply_info.setWordWrap(True)
+        self._reply_info.setStyleSheet(
+            "background: transparent; color: #5C566E; font-size: 12px; border: none;"
+        )
+        reply_lay.addWidget(self._reply_info, stretch=1)
+        cancel_reply = QToolButton()
+        cancel_reply.setText("✕")
+        cancel_reply.setCursor(Qt.PointingHandCursor)
+        cancel_reply.setToolTip("Cancel reply")
+        cancel_reply.setStyleSheet(
+            "QToolButton { border: none; color: #8B849C; font-size: 14px; padding: 4px; }"
+            "QToolButton:hover { color: #1C1730; }"
+        )
+        cancel_reply.clicked.connect(self.clear_reply)
+        reply_lay.addWidget(cancel_reply)
+        root.addWidget(self._reply_bar)
 
         composer = QWidget()
         composer.setObjectName("ComposerBar")
@@ -506,6 +797,7 @@ class ChatPane(QWidget):
         self._conversation_id = conversation.id or ""
         self._has_more = bool(getattr(conversation, "has_more_messages", False))
         self._loading_older = False
+        self.clear_reply()
         self.update_header(conversation)
 
         self._clear_thread()
@@ -603,9 +895,13 @@ class ChatPane(QWidget):
         for offset, message in enumerate(messages):
             self._thread.insertWidget(insert_at + offset, self._make_bubble(message))
 
+        pending = self._pending_jump_id
+
         def _restore() -> None:
             new_max = bar.maximum()
             bar.setValue(old_val + max(0, new_max - old_max))
+            if pending:
+                self.scroll_to_message(pending)
 
         QTimer.singleShot(0, self, _restore)
         QTimer.singleShot(40, self, _restore)
@@ -661,7 +957,53 @@ class ChatPane(QWidget):
             max_bubble_width=self._bubble_max_width(),
         )
         bubble.image_clicked.connect(self._open_image)
+        bubble.reply_requested.connect(self.set_reply_target)
+        bubble.react_requested.connect(self.react_requested.emit)
+        bubble.jump_to_message.connect(self.scroll_to_message)
+        if message.id:
+            self._bubbles[message.id] = bubble
         return bubble
+
+    def scroll_to_message(self, message_id: str) -> None:
+        """Scroll the thread to a message (e.g. tapped reply quote) and flash it."""
+        if not message_id:
+            return
+        bubble = self._bubbles.get(message_id)
+        if bubble is None:
+            # Original may be on an older page — ask to load more, then retry once loaded.
+            if self._has_more and not self._loading_older:
+                self._pending_jump_id = message_id
+                self._loading_older = True
+                self.load_older_requested.emit()
+            return
+        self._pending_jump_id = None
+        if self._scroll is not None:
+            self._scroll.ensureWidgetVisible(bubble, 0, 48)
+        bubble.flash_highlight()
+
+    def set_reply_target(self, message: object) -> None:
+        if not isinstance(message, Message) or not message.id:
+            return
+        self._reply_to = message
+        who = "You" if message.outgoing else "Message"
+        preview = message.text or ("Photo" if message.image_path else "Message")
+        preview = preview.replace("\n", " ")[:100]
+        self._reply_info.setText(f"Replying to {who}\n{preview}")
+        self._reply_bar.setVisible(True)
+        self._input.setFocus()
+
+    def clear_reply(self) -> None:
+        self._reply_to = None
+        self._reply_info.setText("")
+        self._reply_bar.setVisible(False)
+
+    def current_reply(self) -> Message | None:
+        return self._reply_to
+
+    def update_message_reactions(self, message_id: str, reactions) -> None:
+        bubble = self._bubbles.get(message_id)
+        if bubble is not None:
+            bubble.set_reactions(reactions)
 
     def _scroll_to_bottom(self) -> None:
         def _go() -> None:
@@ -676,6 +1018,8 @@ class ChatPane(QWidget):
 
     def _clear_thread(self) -> None:
         self._empty = None
+        self._bubbles.clear()
+        self._pending_jump_id = None
         while self._thread.count() > 1:
             item = self._thread.takeAt(0)
             if item.widget():
@@ -685,6 +1029,8 @@ class ChatPane(QWidget):
         text = self._input.plain()
         if not text:
             return
+        reply_id = self._reply_to.id if self._reply_to else ""
         self._input.clear()
         self._input._fit_height()
-        self.send_requested.emit(text)
+        self.clear_reply()
+        self.send_requested.emit(text, reply_id or "")

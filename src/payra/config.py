@@ -57,3 +57,17 @@ def supabase_url() -> str:
 
 def supabase_anon_key() -> str:
     return os.getenv("SUPABASE_ANON_KEY", "").strip()
+
+
+def gemini_api_key() -> str:
+    """Google AI Studio key — local .env only; never commit."""
+    return os.getenv("GEMINI_API_KEY", "").strip()
+
+
+def gemini_model() -> str:
+    """Free-tier friendly default; override with GEMINI_MODEL in .env."""
+    return (os.getenv("GEMINI_MODEL", "") or "gemini-3.5-flash-lite").strip()
+
+
+def gemini_ready() -> bool:
+    return bool(gemini_api_key())
