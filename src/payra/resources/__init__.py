@@ -12,6 +12,7 @@ from PySide6.QtSvg import QSvgRenderer
 RESOURCES = Path(__file__).resolve().parent
 ICONS = RESOURCES / "icons"
 IMAGES = RESOURCES / "images"
+FONTS = RESOURCES / "fonts"
 NAV_ICONS = ICONS / "nav"
 
 LOGO_PATH = IMAGES / "logo.png"
