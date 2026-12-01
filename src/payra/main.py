@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
+from pathlib import Path
+from xml.sax.saxutils import escape
 
 from PySide6.QtWidgets import QApplication
 
-from payra.resources import load_app_icon
+from payra.resources import FONTS, load_app_icon
 from payra.services import auth as auth_service
 from payra.ui.theme_app import apply_app_theme
 from payra.ui.windows.auth_window import AuthWindow
@@ -51,7 +55,39 @@ class AppController:
         self.show_auth()
 
 
+def _configure_linux_fontconfig() -> None:
+    """Avoid blank emojis on Linux distros where Qt encounters COLRv1 emoji fonts."""
+    if not sys.platform.startswith("linux"):
+        return
+    uid = os.getuid() if hasattr(os, "getuid") else "user"
+    conf_path = Path(tempfile.gettempdir()) / f"payra-fontconfig-{uid}.conf"
+    if os.environ.get("FONTCONFIG_FILE") == str(conf_path):
+        return
+
+    base_conf = os.environ.get("FONTCONFIG_FILE", "/etc/fonts/fonts.conf")
+    dir_tag = f"  <dir>{escape(str(FONTS))}</dir>\n" if FONTS.is_dir() else ""
+    xml = (
+        '<?xml version="1.0"?>\n'
+        '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
+        "<fontconfig>\n"
+        f'  <include ignore_missing="yes">{escape(base_conf)}</include>\n'
+        f"{dir_tag}"
+        "  <selectfont>\n"
+        "    <rejectfont>\n"
+        "      <glob>*COLRv1*</glob>\n"
+        "    </rejectfont>\n"
+        "  </selectfont>\n"
+        "</fontconfig>\n"
+    )
+    try:
+        conf_path.write_text(xml, encoding="utf-8")
+        os.environ["FONTCONFIG_FILE"] = str(conf_path)
+    except OSError:
+        pass
+
+
 def main() -> int:
+    _configure_linux_fontconfig()
     app = QApplication(sys.argv)
     app.setApplicationName("Payra")
     app.setOrganizationName("Payra")

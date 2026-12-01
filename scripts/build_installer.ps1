@@ -18,6 +18,7 @@ pyinstaller `
   --clean `
   --paths src `
   --add-data "src/payra/resources;payra/resources" `
+  --add-data "src/payra/ui/styles;payra/ui/styles" `
   --hidden-import PySide6.QtSvg `
   --collect-all PySide6 `
   --collect-all supabase `
