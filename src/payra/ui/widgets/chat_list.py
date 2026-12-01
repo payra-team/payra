@@ -166,7 +166,9 @@ class ChatListPanel(QWidget):
 
         self.search = QLineEdit()
         self.search.setObjectName("SearchField")
-        self.search.setPlaceholderText("Search messages, people, groups...")
+        self.search.setPlaceholderText("Search people & groups…")
+        self.search.setClearButtonEnabled(True)
+        self.search.setToolTip("Filter chats by name or last message preview")
         root.addWidget(self.search)
 
         header = QHBoxLayout()

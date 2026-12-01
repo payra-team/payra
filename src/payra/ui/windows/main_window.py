@@ -55,6 +55,7 @@ class MainWindow(QMainWindow):
         self._nav_open = True
         self._detail_open = False
         self._section = "chats"
+        self._search_query = ""
         self._opening_chat = False
         self._sending = False
         self._realtime_workers: list = []
@@ -94,6 +95,7 @@ class MainWindow(QMainWindow):
         self._setup_detail_animation()
 
         self.chat_list.conversation_selected.connect(self._open_conversation)
+        self.chat_list.search.textChanged.connect(self._on_search_changed)
         self.chat_pane.send_requested.connect(self._on_send)
         self.chat_pane.attach_requested.connect(self._on_attach)
         self.chat_pane.profile_clicked.connect(self.toggle_detail_panel)
@@ -539,21 +541,37 @@ class MainWindow(QMainWindow):
         else:
             ok(demo_conversations())
 
+    def _on_search_changed(self, text: str) -> None:
+        """Filter Recent Chats as the user types (client-side on loaded conversations)."""
+        self._search_query = (text or "").strip().lower()
+        self.chat_list.set_conversations(self._filtered())
+        if self._active_id:
+            self.chat_list.select(self._active_id)
+
     def _filtered(self) -> list[Conversation]:
         items = list(self._conversations.values())
         key = self._section
         if key == "groups":
-            return [c for c in items if c.is_group]
-        if key == "starred":
-            return [
+            items = [c for c in items if c.is_group]
+        elif key == "starred":
+            items = [
                 c
                 for c in items
                 if getattr(c, "starred", False) or c.id in chat_service.starred_ids()
             ]
-        if key == "ai":
+        elif key == "ai":
             return []
-        if key == "contacts":
-            return items
+        # "chats" / "contacts" keep full (or already section-filtered) list
+
+        query = self._search_query
+        if query:
+            items = [
+                c
+                for c in items
+                if query in (c.name or "").lower()
+                or query in (c.preview or "").lower()
+                or query in (c.initials or "").lower()
+            ]
         return items
 
     def _apply_section(self, *, select_first: bool) -> None:

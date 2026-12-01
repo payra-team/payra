@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QTextOption
+from PySide6.QtGui import QKeyEvent, QTextOption
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from payra.services import ai as ai_service
+from payra.ui.effects import apply_card_shadow
 from payra.ui.widgets.loading import run_busy
 
 
@@ -40,6 +41,45 @@ class _Bubble(QFrame):
             "background: transparent; border: none; color: #1C1730; font-size: 14px;"
         )
         lay.addWidget(label)
+
+
+class _AiInput(QTextEdit):
+    """Growing composer — Enter sends, Shift+Enter newline (same as chat)."""
+
+    send_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ComposerInput")
+        self.setPlaceholderText("Message Payra AI…")
+        self.setToolTip("Enter to send · Shift+Enter for new line")
+        self.setAcceptRichText(False)
+        self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        self.setMinimumHeight(40)
+        self.setMaximumHeight(130)
+        self.textChanged.connect(self._fit_height)
+        self._fit_height()
+
+    def _fit_height(self) -> None:
+        doc = self.document()
+        doc.setTextWidth(max(self.viewport().width(), 100))
+        h = int(doc.size().height()) + 18
+        self.setFixedHeight(max(40, min(130, h)))
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (
+            event.modifiers() & Qt.ShiftModifier
+        ):
+            self.send_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def plain(self) -> str:
+        return self.toPlainText().strip()
 
 
 class AiPane(QWidget):
@@ -114,31 +154,38 @@ class AiPane(QWidget):
         composer = QFrame()
         composer.setObjectName("ComposerBar")
         composer.setAttribute(Qt.WA_StyledBackground, True)
+        apply_card_shadow(composer, blur=16, y=3, alpha=24)
         row = QHBoxLayout(composer)
         row.setContentsMargins(12, 10, 12, 10)
         row.setSpacing(10)
+        row.setAlignment(Qt.AlignBottom)
 
-        self._input = QTextEdit()
-        self._input.setObjectName("ComposerInput")
-        self._input.setPlaceholderText("Ask Payra AI…")
-        self._input.setAcceptRichText(False)
-        self._input.setFixedHeight(44)
-        self._input.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
-        row.addWidget(self._input, stretch=1)
+        input_wrap = QFrame()
+        input_wrap.setObjectName("ComposerInputWrap")
+        input_wrap.setAttribute(Qt.WA_StyledBackground, True)
+        input_row = QHBoxLayout(input_wrap)
+        input_row.setContentsMargins(12, 4, 6, 4)
+        input_row.setSpacing(4)
+        input_row.setAlignment(Qt.AlignBottom)
 
-        self._send = QPushButton("Ask")
+        self._input = _AiInput()
+        self._input.send_requested.connect(self._on_send)
+        input_row.addWidget(self._input, stretch=1)
+        row.addWidget(input_wrap, stretch=1)
+
+        self._send = QPushButton("➤")
         self._send.setObjectName("SendButton")
+        self._send.setToolTip("Send")
         self._send.setCursor(Qt.PointingHandCursor)
-        self._send.setMinimumWidth(72)
         self._send.clicked.connect(self._on_send)
-        row.addWidget(self._send)
+        row.addWidget(self._send, 0, Qt.AlignBottom)
         root.addWidget(composer)
 
         self._rebuild_thread()
         if not ai_service.is_ready():
             self._append_system(
-                "Add GEMINI_API_KEY to your local .env to enable Payra AI "
-                "(free Google AI Studio key)."
+                "Add GEMINI_API_KEY to your local .env (uncomment the line), "
+                "then fully quit and restart Payra."
             )
 
     def _append_system(self, text: str) -> None:
@@ -195,46 +242,51 @@ class AiPane(QWidget):
         self._history = []
         self._rebuild_thread()
 
+    def _set_sending(self, sending: bool) -> None:
+        self._busy = sending
+        self._input.setEnabled(not sending)
+        self._send.setEnabled(not sending)
+        self._send.setText("…" if sending else "➤")
+        self._input.setPlaceholderText(
+            "Thinking…" if sending else "Message Payra AI…"
+        )
+
     def _on_send(self) -> None:
         if self._busy:
             return
-        text = self._input.toPlainText().strip()
+        text = self._input.plain()
         if not text:
             return
         self._input.clear()
+        self._input._fit_height()
         self._append_bubble(text, outgoing=True)
         prior = list(self._history)
         self._history.append(ai_service.AiMessage(role="user", text=text))
-        self._busy = True
-        self._send.setEnabled(False)
-        self._send.setText("…")
+        self._set_sending(True)
 
         def work():
             return ai_service.ask(text, history=prior)
 
         def ok(answer: str) -> None:
-            self._busy = False
-            self._send.setEnabled(True)
-            self._send.setText("Ask")
+            self._set_sending(False)
             self._history.append(ai_service.AiMessage(role="model", text=answer))
             ai_service.save_history(self._history)
             self._append_bubble(answer, outgoing=False)
+            self._input.setFocus()
 
         def fail(err: str) -> None:
-            self._busy = False
-            self._send.setEnabled(True)
-            self._send.setText("Ask")
-            # Roll back the optimistic user turn if the call failed hard mid-flight
-            # (keep it in UI so they can retry contextually via history).
+            self._set_sending(False)
             ai_service.save_history(self._history)
             title = "Payra AI"
-            if "daily" in err.lower() or "free daily" in err.lower():
+            lower = err.lower()
+            if "daily" in lower or "free daily" in lower:
                 title = "Free limit reached"
-            elif "rate limit" in err.lower():
+            elif "rate limit" in lower or "busy" in lower:
                 title = "Slow down"
-            elif "api key" in err.lower() or "GEMINI" in err:
+            elif "api key" in lower or "gemini" in lower:
                 title = "API key needed"
             QMessageBox.information(self.window(), title, err)
+            self._input.setFocus()
 
         run_busy(
             self.window() or self,

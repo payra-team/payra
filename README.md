@@ -220,6 +220,7 @@ Build on each OS with PyInstaller — see [`docs/PACKAGING.md`](docs/PACKAGING.m
 
 ## More docs
 
+- [**FEATURE_CYCLES.md — SDP viva / teammate walkthroughs**](FEATURE_CYCLES.md) (UI → service → DB)
 - [Teammate setup (env / demo users)](docs/TEAMMATE_SETUP.md)
 - [Packaging installers](docs/PACKAGING.md)
 - [macOS setup](docs/SETUP_MAC.md)
