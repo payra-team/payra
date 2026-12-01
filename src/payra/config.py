@@ -10,17 +10,23 @@ from dotenv import load_dotenv
 
 
 def _candidate_env_paths() -> list[Path]:
-    """Search repo root, CWD, next to frozen exe, and ~/.payra/."""
+    """Search repo root, CWD, next to frozen exe, ~/.payra/, and PyInstaller bundle."""
     paths: list[Path] = []
-    # src/payra/config.py → parents[2] = repo root when running from source
-    try:
-        paths.append(Path(__file__).resolve().parents[2] / ".env")
-    except IndexError:
-        pass
-    paths.append(Path.cwd() / ".env")
     if getattr(sys, "frozen", False):
         paths.append(Path(sys.executable).resolve().parent / ".env")
-    paths.append(Path.home() / ".payra" / ".env")
+        paths.append(Path.cwd() / ".env")
+        paths.append(Path.home() / ".payra" / ".env")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            paths.append(Path(meipass) / ".env")
+    else:
+        # src/payra/config.py → parents[2] = repo root when running from source
+        try:
+            paths.append(Path(__file__).resolve().parents[2] / ".env")
+        except IndexError:
+            pass
+        paths.append(Path.cwd() / ".env")
+        paths.append(Path.home() / ".payra" / ".env")
     # de-dupe while preserving order
     seen: set[str] = set()
     out: list[Path] = []

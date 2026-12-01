@@ -39,24 +39,49 @@ jobs:
           pip install -r requirements.txt
           pip install "pyinstaller>=6.0.0"
 
+      - name: Write .env from secret (if set)
+        shell: pwsh
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:ENV_FILE)) {
+            [System.IO.File]::WriteAllText("$PWD\.env", $env:ENV_FILE, [System.Text.UTF8Encoding]::new($false))
+            Write-Host "Wrote .env from ENV_FILE secret."
+          } else {
+            Write-Host "ENV_FILE secret not set or unavailable; building without bundled .env."
+          }
+
       - name: Build Windows onefile executable
         shell: pwsh
         env:
           PYTHONPATH: src
         run: |
-          pyinstaller `
-            --name Payra `
-            --onefile `
-            --windowed `
-            --noconfirm `
-            --clean `
-            --paths src `
-            --icon src/payra/resources/icons/app_icon.png `
-            --add-data "src/payra/resources;payra/resources" `
-            --hidden-import PySide6.QtSvg `
-            --collect-all PySide6 `
-            --collect-all supabase `
-            src/payra/__main__.py
+          $pyinstallerArgs = @(
+            "--name", "Payra",
+            "--onefile",
+            "--windowed",
+            "--noconfirm",
+            "--clean",
+            "--paths", "src",
+            "--icon", "src/payra/resources/icons/app_icon.png",
+            "--add-data", "src/payra/resources;payra/resources",
+            "--hidden-import", "PySide6.QtSvg",
+            "--collect-all", "PySide6",
+            "--collect-all", "supabase"
+          )
+          if (Test-Path ".env" -PathType Leaf) {
+            $pyinstallerArgs += @("--add-data", ".env;.")
+          }
+          $pyinstallerArgs += "src/payra/__main__.py"
+          pyinstaller @pyinstallerArgs
+
+      - name: Clean up temporary .env
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path ".env" -PathType Leaf) {
+            Remove-Item ".env" -Force
+          }
 
       - name: Verify onefile output
         shell: pwsh
